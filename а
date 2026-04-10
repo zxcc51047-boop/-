@@ -1,0 +1,1286 @@
+import os
+import json
+import sqlite3
+import urllib.request
+from aiogram import Bot, Dispatcher, types
+from aiogram.types import WebAppInfo, InlineKeyboardMarkup, InlineKeyboardButton
+from aiogram.utils import executor
+from fpdf import FPDF
+
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+MANAGER_ID = int(os.environ.get("TELEGRAM_ADMIN_ID", "0"))
+DOMAIN = os.environ.get("REPLIT_DEV_DOMAIN", "")
+WEBAPP_BUYOUT_URL = f"https://{DOMAIN}/api/webapp"
+WEBAPP_PRODUCTS_URL = f"https://{DOMAIN}/api/webapp/products"
+DB_PATH = os.path.join(os.path.dirname(__file__), "orders.db")
+FONT_PATH = os.path.join(os.path.dirname(__file__), "DejaVuSans.ttf")
+FONT_URL = "https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf"
+
+bot = Bot(token=TOKEN)
+dp = Dispatcher(bot)
+admin_states = {}
+photo_states = {}
+
+T = {
+    "uk": {
+        "choose_lang": "👋 Привіт! Обери мову / Choose language:",
+        "lang_set": "✅ Мову встановлено: Українська 🇺🇦",
+        "main_menu": "👋 Вітаю! Обери дію:",
+        "btn_links": "🔗 Посилання",
+        "btn_buyout": "🛒 Викуп товару",
+        "btn_products": "📦 Товари під замовлення",
+        "btn_manager": "📩 Менеджер",
+        "btn_orders": "📋 Мої замовлення",
+        "btn_admin": "🛡 Адмін-панель",
+        "order_sent": "✅ Заявку отримано! Менеджер скоро зв'яжеться з вами.",
+        "no_orders": "📭 У вас ще немає замовлень.",
+        "orders_title": "📋 Ваші замовлення:",
+        "status_notify": "📋 Ваша заявка #{id} ({name})\nСтатус оновлено: {status}",
+        "msg_from_mgr": "📨 Повідомлення від менеджера (заявка #{id}):\n\n{text}",
+        "channel_msg": "📢 Канал",
+        "manager_msg": "👨‍💼 Менеджер",
+        "buyout_prompt": "Натисни кнопку нижче щоб заповнити заявку:",
+        "products_prompt": "Натисни кнопку нижче щоб надіслати запит на товар:",
+        "no_access": "⛔️ У вас немає доступу.",
+        "error": "Сталася помилка. Спробуйте ще раз.",
+        "sent_msg": "✅ Відправлено. Менеджер скоро напише.",
+        "open_buyout": "🛒 Відкрити форму замовлення",
+        "open_products": "📦 Відкрити форму товарів",
+        "receipt_caption": "📄 Квитанція для заявки #{id}",
+        "receipt_btn": "📄 Отримати чек",
+        "order_type_buy": "🛒 Викуп",
+        "order_type_prod": "📦 Товар",
+    },
+    "en": {
+        "choose_lang": "👋 Hello! Choose language / Обери мову:",
+        "lang_set": "✅ Language set: English 🇬🇧",
+        "main_menu": "👋 Welcome! Choose an action:",
+        "btn_links": "🔗 Links",
+        "btn_buyout": "🛒 Purchase item",
+        "btn_products": "📦 Items on order",
+        "btn_manager": "📩 Manager",
+        "btn_orders": "📋 My orders",
+        "btn_admin": "🛡 Admin panel",
+        "order_sent": "✅ Order received! Manager will contact you soon.",
+        "no_orders": "📭 You have no orders yet.",
+        "orders_title": "📋 Your orders:",
+        "status_notify": "📋 Your order #{id} ({name})\nStatus updated: {status}",
+        "msg_from_mgr": "📨 Message from manager (order #{id}):\n\n{text}",
+        "channel_msg": "📢 Channel",
+        "manager_msg": "👨‍💼 Manager",
+        "buyout_prompt": "Press the button below to fill in the order form:",
+        "products_prompt": "Press the button below to send a product request:",
+        "no_access": "⛔️ You don't have access.",
+        "error": "An error occurred. Please try again.",
+        "sent_msg": "✅ Sent. Manager will respond soon.",
+        "open_buyout": "🛒 Open order form",
+        "open_products": "📦 Open product form",
+        "receipt_caption": "📄 Receipt for order #{id}",
+        "receipt_btn": "📄 Get receipt",
+        "order_type_buy": "🛒 Purchase",
+        "order_type_prod": "📦 Product",
+    },
+}
+
+STATUS_LABELS = {
+    "new": {"uk": "🆕 Нова", "en": "🆕 New"},
+    "in_progress": {"uk": "🔄 В роботі", "en": "🔄 In progress"},
+    "done": {"uk": "✅ Виконана", "en": "✅ Done"},
+    "cancelled": {"uk": "❌ Скасована", "en": "❌ Cancelled"},
+}
+
+TRACKING_STATUSES = {
+    "transit": "В дорозі 🚚",
+    "customs": "На митниці 🛃",
+    "delivered": "Доставлено ✅",
+}
+
+
+def t(key: str, lang: str, **kwargs) -> str:
+    text = T.get(lang, T["uk"]).get(key, key)
+    return text.format(**kwargs) if kwargs else text
+
+
+def sl(status: str, lang: str) -> str:
+    return STATUS_LABELS.get(status, {}).get(lang, status)
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER PRIMARY KEY,
+        username TEXT,
+        language TEXT DEFAULT 'uk'
+    )''')
+    c.execute('''CREATE TABLE IF NOT EXISTS orders (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        form_type TEXT,
+        user_id INTEGER,
+        username TEXT,
+        name TEXT,
+        link TEXT,
+        description TEXT,
+        delivery_type TEXT,
+        service TEXT,
+        city TEXT,
+        address TEXT,
+        photos TEXT,
+        status TEXT DEFAULT 'new',
+        price REAL DEFAULT 0,
+        delivery_price REAL DEFAULT 0,
+        created_at TEXT DEFAULT (datetime('now','localtime'))
+    )''')
+    try:
+        c.execute("ALTER TABLE orders ADD COLUMN delivery_price REAL DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        c.execute("ALTER TABLE users ADD COLUMN note TEXT DEFAULT ''")
+    except Exception:
+        pass
+    try:
+        c.execute("ALTER TABLE orders ADD COLUMN tracking_number TEXT DEFAULT NULL")
+    except Exception:
+        pass
+    try:
+        c.execute("ALTER TABLE orders ADD COLUMN tracking_status TEXT DEFAULT NULL")
+    except Exception:
+        pass
+    conn.commit()
+    conn.close()
+
+
+def get_user_lang(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT language FROM users WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def set_user_lang(user_id: int, username: str, lang: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "INSERT OR REPLACE INTO users (user_id, username, language) VALUES (?,?,?)",
+        (user_id, username or "", lang)
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_lang(user_id: int) -> str:
+    return get_user_lang(user_id) or "uk"
+
+
+def save_order(data: dict, user_id: int, username: str) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        '''INSERT INTO orders (form_type,user_id,username,name,link,description,delivery_type,service,city,address,photos)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
+        (
+            data.get("formType", "buyout"),
+            user_id,
+            username or "",
+            data.get("name", "—"),
+            data.get("link", "—"),
+            data.get("desc", "—"),
+            data.get("deliveryType", "—"),
+            data.get("service", "—"),
+            data.get("city", "—"),
+            data.get("address", "—"),
+            json.dumps(data.get("photos", []))
+        )
+    )
+    oid = c.lastrowid
+    conn.commit()
+    conn.close()
+    return oid
+
+
+COLS = "id,form_type,user_id,username,name,link,description,delivery_type,service,city,address,photos,status,price,delivery_price,created_at,tracking_number,tracking_status"
+
+
+def get_orders(status=None, limit=5, offset=0):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    if status:
+        c.execute(
+            f"SELECT {COLS} FROM orders WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?",
+            (status, limit, offset)
+        )
+    else:
+        c.execute(
+            f"SELECT {COLS} FROM orders ORDER BY id DESC LIMIT ? OFFSET ?",
+            (limit, offset)
+        )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_user_orders(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        f"SELECT {COLS} FROM orders WHERE user_id=? ORDER BY id DESC LIMIT 20",
+        (user_id,)
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def count_orders(status=None) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    if status:
+        c.execute("SELECT COUNT(*) FROM orders WHERE status=?", (status,))
+    else:
+        c.execute("SELECT COUNT(*) FROM orders")
+    n = c.fetchone()[0]
+    conn.close()
+    return n
+
+
+def get_order(order_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(f"SELECT {COLS} FROM orders WHERE id=?", (order_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def update_status(order_id: int, status: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+    conn.commit()
+    conn.close()
+
+
+def update_price(order_id: int, price: float):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE orders SET price=? WHERE id=?", (price, order_id))
+    conn.commit()
+    conn.close()
+
+
+def update_delivery_price(order_id: int, price: float):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("UPDATE orders SET delivery_price=? WHERE id=?", (price, order_id))
+    conn.commit()
+    conn.close()
+
+
+def get_stats():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM orders")
+    total = c.fetchone()[0]
+    c.execute("SELECT COALESCE(SUM(price),0) FROM orders")
+    money = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM orders WHERE status='new'")
+    new_c = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM orders WHERE status='in_progress'")
+    prog_c = c.fetchone()[0]
+    c.execute("SELECT COUNT(*) FROM orders WHERE status='done'")
+    done_c = c.fetchone()[0]
+    c.execute(
+        "SELECT username, COUNT(*) as cnt FROM orders GROUP BY user_id ORDER BY cnt DESC LIMIT 5"
+    )
+    top = c.fetchall()
+    conn.close()
+    return total, money, new_c, prog_c, done_c, top
+
+
+def order_row_to_dict(row) -> dict:
+    cols = [
+        "id", "form_type", "user_id", "username", "name", "link", "description",
+        "delivery_type", "service", "city", "address", "photos", "status",
+        "price", "delivery_price", "created_at", "tracking_number", "tracking_status"
+    ]
+    return dict(zip(cols, row))
+
+
+def update_tracking(order_id: int, number: str = None, status: str = None):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    if number is not None:
+        c.execute("UPDATE orders SET tracking_number=? WHERE id=?", (number, order_id))
+    if status is not None:
+        c.execute("UPDATE orders SET tracking_status=? WHERE id=?", (status, order_id))
+    conn.commit()
+    conn.close()
+
+
+def get_crm_clients(limit=8, offset=0):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''
+        SELECT o.user_id, COALESCE(u.username, o.username) as username,
+               COUNT(o.id) as order_cnt,
+               COALESCE(SUM(o.price + o.delivery_price), 0) as total_spent,
+               MAX(o.created_at) as last_order
+        FROM orders o
+        LEFT JOIN users u ON u.user_id = o.user_id
+        GROUP BY o.user_id
+        ORDER BY last_order DESC
+        LIMIT ? OFFSET ?
+    ''', (limit, offset))
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def count_crm_clients() -> int:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(DISTINCT user_id) FROM orders")
+    n = c.fetchone()[0]
+    conn.close()
+    return n
+
+
+def get_client_profile(user_id: int):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute('''
+        SELECT o.user_id,
+               COALESCE(u.username, o.username) as username,
+               COUNT(o.id) as order_cnt,
+               COALESCE(SUM(o.price + o.delivery_price), 0) as total_spent,
+               MAX(o.created_at) as last_order,
+               COALESCE(u.note, '') as note
+        FROM orders o
+        LEFT JOIN users u ON u.user_id = o.user_id
+        WHERE o.user_id = ?
+        GROUP BY o.user_id
+    ''', (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def get_client_orders(user_id: int, limit=5, offset=0):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        f"SELECT {COLS} FROM orders WHERE user_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+        (user_id, limit, offset)
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def count_client_orders(user_id: int) -> int:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM orders WHERE user_id=?", (user_id,))
+    n = c.fetchone()[0]
+    conn.close()
+    return n
+
+
+def add_client_note(user_id: int, note: str):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "INSERT OR IGNORE INTO users (user_id, username, language) VALUES (?,?,?)",
+        (user_id, "", "uk")
+    )
+    c.execute("UPDATE users SET note=? WHERE user_id=?", (note, user_id))
+    conn.commit()
+    conn.close()
+
+
+def order_num(order_id: int) -> str:
+    return f"WL-{order_id:05d}"
+
+
+def get_client_note(user_id: int) -> str:
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT note FROM users WHERE user_id=?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row and row[0] else ""
+
+
+def ensure_font():
+    if not os.path.exists(FONT_PATH):
+        print("Завантаження шрифту DejaVuSans...")
+        urllib.request.urlretrieve(FONT_URL, FONT_PATH)
+
+
+def generate_receipt(order: dict, lang: str = "uk") -> str:
+    ensure_font()
+    pdf = FPDF()
+    pdf.set_margins(15, 15, 15)
+    pdf.add_font("DejaVu", fname=FONT_PATH)
+    pdf.add_page()
+    W = pdf.w - 30
+    LW = 55
+    VW = W - LW
+
+    def line_sep():
+        pdf.set_draw_color(46, 204, 143)
+        pdf.set_line_width(0.6)
+        x = pdf.l_margin
+        pdf.line(x, pdf.get_y(), x + W, pdf.get_y())
+        pdf.ln(5)
+
+    def row(label: str, value: str):
+        val = str(value) if value else "—"
+        pdf.set_font("DejaVu", size=10)
+        pdf.set_text_color(30, 30, 30)
+        lines = pdf.multi_cell(VW, 7, val, dry_run=True, output="LINES")
+        row_h = max(7, len(lines) * 7)
+        y0 = pdf.get_y()
+        pdf.set_font("DejaVu", size=9)
+        pdf.set_text_color(130, 130, 130)
+        pdf.set_xy(pdf.l_margin, y0)
+        pdf.cell(LW, row_h, label, ln=False)
+        pdf.set_font("DejaVu", size=10)
+        pdf.set_text_color(30, 30, 30)
+        pdf.set_xy(pdf.l_margin + LW, y0)
+        pdf.multi_cell(VW, 7, val)
+        if pdf.get_y() < y0 + row_h:
+            pdf.set_y(y0 + row_h)
+        pdf.ln(1)
+
+    pdf.set_font("DejaVu", size=22)
+    pdf.set_text_color(46, 204, 143)
+    pdf.cell(W, 12, "WestLink", ln=True, align="C")
+    pdf.set_font("DejaVu", size=11)
+    pdf.set_text_color(80, 80, 80)
+    title = "Квитанція" if lang == "uk" else "Receipt"
+    pdf.cell(W, 8, title, ln=True, align="C")
+    pdf.ln(4)
+    line_sep()
+
+    o_type = (
+        ("Викуп товару" if lang == "uk" else "Purchase")
+        if order["form_type"] == "buyout"
+        else ("Товар під замовлення" if lang == "uk" else "Product order")
+    )
+
+    if lang == "uk":
+        rows_data = [
+            ("Номер заявки:", order_num(order['id'])),
+            ("Тип:", o_type),
+            ("Товар:", order["name"]),
+            ("Опис:", order["description"]),
+            ("Доставка:", order["delivery_type"]),
+            ("Служба:", order["service"]),
+            ("Місто:", order["city"]),
+            ("Адреса:", order["address"]),
+            ("Клієнт:", f"@{order['username']}"),
+            ("Дата:", order["created_at"]),
+        ]
+    else:
+        rows_data = [
+            ("Order ID:", order_num(order['id'])),
+            ("Type:", o_type),
+            ("Item:", order["name"]),
+            ("Description:", order["description"]),
+            ("Delivery:", order["delivery_type"]),
+            ("Service:", order["service"]),
+            ("City:", order["city"]),
+            ("Address:", order["address"]),
+            ("Client:", f"@{order['username']}"),
+            ("Date:", order["created_at"]),
+        ]
+
+    for lbl, val in rows_data:
+        row(lbl, val)
+
+    pdf.ln(3)
+    line_sep()
+
+    price_str = f"{order['price']:.2f} UAH" if order.get("price") else ("Не вказана" if lang == "uk" else "Not set")
+    delivery_str = f"{order['delivery_price']:.2f} UAH" if order.get("delivery_price") else ("Не вказана" if lang == "uk" else "Not set")
+    total = (order.get("price") or 0) + (order.get("delivery_price") or 0)
+    total_str = f"{total:.2f} UAH" if total > 0 else "—"
+    price_label = "Ціна товару:" if lang == "uk" else "Item price:"
+    delivery_label = "Ціна доставки:" if lang == "uk" else "Delivery price:"
+    total_label = "Разом:" if lang == "uk" else "Total:"
+
+    def price_row(label, value, green=False):
+        pdf.set_font("DejaVu", size=11)
+        if green:
+            pdf.set_text_color(46, 204, 143)
+        else:
+            pdf.set_text_color(130, 130, 130)
+        pdf.set_xy(pdf.l_margin, pdf.get_y())
+        pdf.cell(LW, 9, label, ln=False)
+        pdf.set_text_color(20, 20, 20)
+        if green:
+            pdf.set_font("DejaVu", size=12)
+        else:
+            pdf.set_font("DejaVu", size=11)
+        pdf.cell(VW, 9, value, ln=True)
+
+    price_row(price_label, price_str)
+    price_row(delivery_label, delivery_str)
+    pdf.ln(2)
+    price_row(total_label, total_str, green=True)
+    pdf.ln(4)
+    line_sep()
+
+    pdf.set_font("DejaVu", size=8)
+    pdf.set_text_color(170, 170, 170)
+    footer = "WestLink — твої покупки без кордонів" if lang == "uk" else "WestLink — your purchases without borders"
+    pdf.cell(W, 6, footer, ln=True, align="C")
+
+    path = f"/tmp/receipt_{order['id']}.pdf"
+    pdf.output(path)
+    return path
+
+
+def main_kb(user_id: int, lang: str) -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.add(t("btn_links", lang))
+    kb.add(types.KeyboardButton(t("btn_buyout", lang), web_app=WebAppInfo(url=WEBAPP_BUYOUT_URL)))
+    kb.add(types.KeyboardButton(t("btn_products", lang), web_app=WebAppInfo(url=WEBAPP_PRODUCTS_URL)))
+    kb.add(t("btn_manager", lang))
+    kb.add(t("btn_orders", lang))
+    if user_id == MANAGER_ID:
+        kb.add(t("btn_admin", lang))
+    return kb
+
+
+def lang_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup()
+    kb.add(
+        InlineKeyboardButton("🇺🇦 Українська", callback_data="lang:uk"),
+        InlineKeyboardButton("🇬🇧 English", callback_data="lang:en"),
+    )
+    return kb
+
+
+def admin_panel_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=2)
+    all_c = count_orders()
+    new_c = count_orders("new")
+    prog_c = count_orders("in_progress")
+    done_c = count_orders("done")
+    kb.add(
+        InlineKeyboardButton(f"🗂 Всі ({all_c})", callback_data="orders:all:0"),
+        InlineKeyboardButton(f"🆕 Нові ({new_c})", callback_data="orders:new:0"),
+    )
+    kb.add(
+        InlineKeyboardButton(f"🔄 В роботі ({prog_c})", callback_data="orders:in_progress:0"),
+        InlineKeyboardButton(f"✅ Виконані ({done_c})", callback_data="orders:done:0"),
+    )
+    crm_c = count_crm_clients()
+    kb.add(
+        InlineKeyboardButton(f"👥 CRM ({crm_c} клієнтів)", callback_data="crm:0"),
+    )
+    kb.add(InlineKeyboardButton("📊 Статистика", callback_data="stats"))
+    return kb
+
+
+def crm_list_kb(clients, offset, total) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=1)
+    for uid, uname, cnt, spent, last in clients:
+        name = f"@{uname}" if uname else f"ID {uid}"
+        kb.add(InlineKeyboardButton(
+            f"👤 {name} — {cnt} зам. | {spent:.0f} ₴",
+            callback_data=f"crmclient:{uid}:0"
+        ))
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton("◀️", callback_data=f"crm:{offset-8}"))
+    if offset + 8 < total:
+        nav.append(InlineKeyboardButton("▶️", callback_data=f"crm:{offset+8}"))
+    if nav:
+        kb.row(*nav)
+    kb.add(InlineKeyboardButton("🔙 Назад", callback_data="admin"))
+    return kb
+
+
+def crm_profile_kb(user_id: int, offset: int, order_offset: int, total_orders: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        InlineKeyboardButton("💬 Написати", callback_data=f"crmmsg:{user_id}"),
+        InlineKeyboardButton("📝 Нотатка", callback_data=f"crmnote:{user_id}"),
+    )
+    nav = []
+    if order_offset > 0:
+        nav.append(InlineKeyboardButton("◀️ Замовлення", callback_data=f"crmclient:{user_id}:{order_offset-5}"))
+    if order_offset + 5 < total_orders:
+        nav.append(InlineKeyboardButton("▶️ Замовлення", callback_data=f"crmclient:{user_id}:{order_offset+5}"))
+    if nav:
+        kb.row(*nav)
+    kb.add(InlineKeyboardButton("🔙 Всі клієнти", callback_data=f"crm:{offset}"))
+    return kb
+
+
+def order_detail_kb(order_id: int, current_status: str, back_status: str = "all", back_offset: int = 0) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardMarkup(row_width=2)
+    statuses = [
+        ("🆕 Нова", "new"),
+        ("🔄 В роботі", "in_progress"),
+        ("✅ Виконана", "done"),
+        ("❌ Скасована", "cancelled")
+    ]
+    for label, st in statuses:
+        if st != current_status:
+            kb.add(InlineKeyboardButton(label, callback_data=f"setstatus:{order_id}:{st}:{back_status}:{back_offset}"))
+    kb.add(
+        InlineKeyboardButton("💰 Ціна товару", callback_data=f"setprice:{order_id}:{back_status}:{back_offset}"),
+        InlineKeyboardButton("🚚 Ціна доставки", callback_data=f"setdelprice:{order_id}:{back_status}:{back_offset}"),
+    )
+    kb.add(
+        InlineKeyboardButton("💬 Написати клієнту", callback_data=f"reply:{order_id}:{back_status}:{back_offset}"),
+    )
+    kb.add(
+        InlineKeyboardButton("📦 Трек-номер", callback_data=f"settrack:{order_id}:{back_status}:{back_offset}"),
+        InlineKeyboardButton("📍 Статус трек.", callback_data=f"trackstatus:{order_id}:{back_status}:{back_offset}"),
+    )
+    kb.add(
+        InlineKeyboardButton("📄 Чек (PDF)", callback_data=f"adminreceipt:{order_id}"),
+    )
+    kb.add(InlineKeyboardButton("🔙 Назад", callback_data=f"orders:{back_status}:{back_offset}"))
+    return kb
+
+
+def order_text(o: dict) -> str:
+    num = order_num(o['id'])
+    form_label = "🛒 Викуп" if o["form_type"] == "buyout" else "📦 Товар"
+    status_label = sl(o["status"], "uk")
+    total = (o.get("price") or 0) + (o.get("delivery_price") or 0)
+    text = (
+        f"📋 Заявка {num}\n\n"
+        f"Тип: {form_label}\n"
+        f"📦 {o['name']}\n"
+        f"🔗 {o['link']}\n"
+        f"📝 {o['description']}\n\n"
+        f"🚚 Доставка: {o['delivery_type']}\n"
+        f"📮 Служба: {o['service']}\n"
+        f"🏙 Місто: {o['city']}\n"
+        f"📍 Адреса: {o['address']}\n\n"
+        f"👤 @{o['username']} | 🆔 {o['user_id']}\n"
+        f"📅 {o['created_at']}\n\n"
+        f"💰 Ціна: {o['price']:.2f} ₴\n"
+        f"🚚 Доставка: {o['delivery_price']:.2f} ₴\n"
+        f"💵 Разом: {total:.2f} ₴\n\n"
+        f"Статус: {status_label}"
+    )
+    if o.get("tracking_number"):
+        text += f"\n\n📦 Трек: {o['tracking_number']}"
+    if o.get("tracking_status"):
+        ts_label = TRACKING_STATUSES.get(o["tracking_status"], o["tracking_status"])
+        text += f"\n📍 Статус: {ts_label}"
+    return text
+
+
+@dp.message_handler(commands=["start"])
+async def cmd_start(msg: types.Message):
+    uid = msg.from_user.id
+    lang = get_user_lang(uid)
+    if lang:
+        await msg.answer(t("main_menu", lang), reply_markup=main_kb(uid, lang))
+    else:
+        await msg.answer(T["uk"]["choose_lang"], reply_markup=lang_kb())
+
+
+@dp.message_handler(commands=["lang"])
+async def cmd_lang(msg: types.Message):
+    await msg.answer(T["uk"]["choose_lang"], reply_markup=lang_kb())
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("lang:"))
+async def cb_lang(cb: types.CallbackQuery):
+    lang = cb.data.split(":")[1]
+    uid = cb.from_user.id
+    set_user_lang(uid, cb.from_user.username, lang)
+    await cb.message.edit_text(t("lang_set", lang))
+    await cb.message.answer(t("main_menu", lang), reply_markup=main_kb(uid, lang))
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data == "admin")
+async def cb_admin(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    await cb.message.edit_text("🛡 Адмін-панель", reply_markup=admin_panel_kb())
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("orders:"))
+async def cb_orders(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    status = parts[1] if parts[1] != "all" else None
+    offset = int(parts[2])
+    label = parts[1]
+    rows = get_orders(status=status, limit=5, offset=offset)
+    total = count_orders(status)
+    if not rows:
+        await cb.answer("Немає заявок", show_alert=True)
+        return
+    kb = InlineKeyboardMarkup(row_width=1)
+    for r in rows:
+        o = order_row_to_dict(r)
+        num = order_num(o["id"])
+        st = sl(o["status"], "uk")
+        btn_text = f"{num} | {o['name'][:20]} | {st}"
+        kb.add(InlineKeyboardButton(btn_text, callback_data=f"order:{o['id']}:list:{label}:{offset}"))
+    nav = []
+    if offset > 0:
+        nav.append(InlineKeyboardButton("◀️", callback_data=f"orders:{label}:{offset-5}"))
+    if offset + 5 < total:
+        nav.append(InlineKeyboardButton("▶️", callback_data=f"orders:{label}:{offset+5}"))
+    if nav:
+        kb.row(*nav)
+    kb.add(InlineKeyboardButton("🔙 Адмін-панель", callback_data="admin"))
+    status_title = {"all": "Всі", "new": "Нові", "in_progress": "В роботі", "done": "Виконані"}.get(label, label)
+    await cb.message.edit_text(
+        f"📋 {status_title} заявки ({offset+1}-{min(offset+5,total)} з {total}):",
+        reply_markup=kb
+    )
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("order:"))
+async def cb_order_detail(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    back_status = parts[3] if len(parts) > 3 else "all"
+    back_offset = int(parts[4]) if len(parts) > 4 else 0
+    row = get_order(order_id)
+    if not row:
+        await cb.answer("Заявку не знайдено", show_alert=True)
+        return
+    o = order_row_to_dict(row)
+    text = order_text(o)
+    kb = order_detail_kb(order_id, o["status"], back_status, back_offset)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("setstatus:"))
+async def cb_set_status(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    new_status = parts[2]
+    back_status = parts[3] if len(parts) > 3 else "all"
+    back_offset = int(parts[4]) if len(parts) > 4 else 0
+    update_status(order_id, new_status)
+    row = get_order(order_id)
+    o = order_row_to_dict(row)
+    client_lang = get_lang(o["user_id"])
+    try:
+        await bot.send_message(
+            o["user_id"],
+            t("status_notify", client_lang, id=order_id, name=o["name"], status=sl(new_status, client_lang))
+        )
+    except Exception:
+        pass
+    text = order_text(o)
+    kb = order_detail_kb(order_id, o["status"], back_status, back_offset)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer(f"Статус змінено на {sl(new_status, 'uk')}")
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("setprice:"))
+async def cb_set_price(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    admin_states[cb.from_user.id] = {"state": "waiting_price", "order_id": order_id}
+    await cb.message.answer(f"Введіть ціну товару для заявки #{order_id}:")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("setdelprice:"))
+async def cb_set_del_price(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    admin_states[cb.from_user.id] = {"state": "waiting_delivery_price", "order_id": order_id}
+    await cb.message.answer(f"Введіть ціну доставки для заявки #{order_id}:")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("reply:"))
+async def cb_reply(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    row = get_order(order_id)
+    o = order_row_to_dict(row)
+    admin_states[cb.from_user.id] = {"state": "waiting_reply", "client_id": o["user_id"], "order_id": order_id}
+    await cb.message.answer(f"Напишіть повідомлення клієнту @{o['username']} (заявка #{order_id}):")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("settrack:"))
+async def cb_set_track(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    back_status = parts[2] if len(parts) > 2 else "all"
+    back_offset = int(parts[3]) if len(parts) > 3 else 0
+    admin_states[cb.from_user.id] = {
+        "state": "waiting_track",
+        "order_id": order_id,
+        "back_status": back_status,
+        "back_offset": back_offset
+    }
+    await cb.message.answer(f"Введіть трек-номер для {order_num(order_id)}:")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("trackstatus:"))
+async def cb_track_status(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    back_status = parts[2] if len(parts) > 2 else "all"
+    back_offset = int(parts[3]) if len(parts) > 3 else 0
+    kb = InlineKeyboardMarkup(row_width=1)
+    for key, label in TRACKING_STATUSES.items():
+        kb.add(InlineKeyboardButton(label, callback_data=f"settrackst:{order_id}:{key}:{back_status}:{back_offset}"))
+    kb.add(InlineKeyboardButton("🔙 Назад", callback_data=f"order:{order_id}:list:{back_status}:{back_offset}"))
+    await cb.message.edit_text(f"Оберіть статус відстеження для {order_num(order_id)}:", reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("settrackst:"))
+async def cb_set_track_status(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    order_id = int(parts[1])
+    track_st = parts[2]
+    back_status = parts[3] if len(parts) > 3 else "all"
+    back_offset = int(parts[4]) if len(parts) > 4 else 0
+    update_tracking(order_id, status=track_st)
+    row = get_order(order_id)
+    o = order_row_to_dict(row)
+    ts_label = TRACKING_STATUSES.get(track_st, track_st)
+    try:
+        track_msg = f"📍 Оновлення відстеження {order_num(order_id)}\n\nСтатус: {ts_label}"
+        if o.get("tracking_number"):
+            track_msg += f"\nТрек-номер: {o['tracking_number']}"
+        await bot.send_message(o["user_id"], track_msg)
+    except Exception:
+        pass
+    text = order_text(o)
+    kb = order_detail_kb(order_id, o["status"], back_status, back_offset)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer(f"Статус трекінгу: {ts_label}")
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("adminreceipt:"))
+async def cb_admin_receipt(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    order_id = int(cb.data.split(":")[1])
+    row = get_order(order_id)
+    if not row:
+        await cb.answer("Заявку не знайдено", show_alert=True)
+        return
+    o = order_row_to_dict(row)
+    try:
+        path = generate_receipt(o, "uk")
+        with open(path, "rb") as f:
+            await cb.message.answer_document(f, caption=f"📄 Квитанція {order_num(order_id)}")
+    except Exception as e:
+        await cb.message.answer(f"❌ Помилка генерації чеку: {e}")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data == "stats")
+async def cb_stats(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    total, money, new_c, prog_c, done_c, top = get_stats()
+    top_text = "\n".join([f" @{u} — {c} зам." for u, c in top]) if top else " —"
+    text = (
+        f"📊 Статистика\n\n"
+        f"Всього заявок: {total}\n"
+        f"💰 Загальна сума: {money:.2f} ₴\n\n"
+        f"🆕 Нових: {new_c}\n"
+        f"🔄 В роботі: {prog_c}\n"
+        f"✅ Виконаних: {done_c}\n\n"
+        f"🏆 Топ клієнтів:\n{top_text}"
+    )
+    kb = InlineKeyboardMarkup()
+    kb.add(InlineKeyboardButton("🔙 Адмін-панель", callback_data="admin"))
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("crm:"))
+async def cb_crm(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    offset = int(cb.data.split(":")[1])
+    total = count_crm_clients()
+    clients = get_crm_clients(limit=8, offset=offset)
+    if not clients:
+        await cb.answer("Немає клієнтів", show_alert=True)
+        return
+    kb = crm_list_kb(clients, offset, total)
+    await cb.message.edit_text(f"👥 CRM — клієнти ({offset+1}-{min(offset+8,total)} з {total}):", reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("crmclient:"))
+async def cb_crm_client(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    parts = cb.data.split(":")
+    client_id = int(parts[1])
+    order_offset = int(parts[2]) if len(parts) > 2 else 0
+    profile = get_client_profile(client_id)
+    if not profile:
+        await cb.answer("Клієнта не знайдено", show_alert=True)
+        return
+    uid, uname, order_cnt, total_spent, last_order, note = profile
+    total_orders = count_client_orders(client_id)
+    orders = get_client_orders(client_id, limit=5, offset=order_offset)
+    name = f"@{uname}" if uname else f"ID {uid}"
+    text = (
+        f"👤 Клієнт: {name}\n"
+        f"🆔 ID: {uid}\n"
+        f"📦 Замовлень: {order_cnt}\n"
+        f"💰 Витрачено: {total_spent:.0f} ₴\n"
+        f"📅 Остання активність: {last_order}\n"
+    )
+    if note:
+        text += f"\n📝 Нотатка: {note}\n"
+    if orders:
+        text += "\n📋 Останні замовлення:\n"
+        for r in orders:
+            o = order_row_to_dict(r)
+            num = order_num(o["id"])
+            st = sl(o["status"], "uk")
+            text += f"  {num} — {o['name'][:20]} — {st}\n"
+    kb = crm_profile_kb(client_id, 0, order_offset, total_orders)
+    await cb.message.edit_text(text, reply_markup=kb)
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("crmmsg:"))
+async def cb_crm_msg(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    client_id = int(cb.data.split(":")[1])
+    admin_states[cb.from_user.id] = {"state": "waiting_crm_msg", "client_id": client_id}
+    await cb.message.answer(f"Напишіть повідомлення для клієнта ID {client_id}:")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("crmnote:"))
+async def cb_crm_note(cb: types.CallbackQuery):
+    if cb.from_user.id != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(cb.from_user.id)), show_alert=True)
+        return
+    client_id = int(cb.data.split(":")[1])
+    admin_states[cb.from_user.id] = {"state": "waiting_crm_note", "client_id": client_id}
+    await cb.message.answer(f"Введіть нотатку для клієнта ID {client_id}:")
+    await cb.answer()
+
+
+@dp.callback_query_handler(lambda c: c.data.startswith("receipt:"))
+async def cb_receipt(cb: types.CallbackQuery):
+    order_id = int(cb.data.split(":")[1])
+    row = get_order(order_id)
+    if not row:
+        await cb.answer("Заявку не знайдено", show_alert=True)
+        return
+    o = order_row_to_dict(row)
+    uid = cb.from_user.id
+    if o["user_id"] != uid and uid != MANAGER_ID:
+        await cb.answer(t("no_access", get_lang(uid)), show_alert=True)
+        return
+    lang = get_lang(uid)
+    try:
+        path = generate_receipt(o, lang)
+        with open(path, "rb") as f:
+            await cb.message.answer_document(
+                f,
+                caption=t("receipt_caption", lang, id=order_num(order_id))
+            )
+    except Exception as e:
+        await cb.message.answer(f"❌ Помилка генерації чеку: {e}")
+    await cb.answer()
+
+
+@dp.message_handler(content_types=types.ContentType.WEB_APP_DATA)
+async def on_webapp(msg: types.Message):
+    uid = msg.from_user.id
+    lang = get_lang(uid)
+    try:
+        data = json.loads(msg.web_app_data.data)
+        form_type = data.get("formType", "buyout")
+        items = data.get("items", [])
+        all_photo_ids_early = data.get("allPhotoIds", [])
+        total_photos = len(all_photo_ids_early)
+        order_id = save_order(data, uid, msg.from_user.username)
+        num = order_num(order_id)
+        delivery_line = f"🚚 Доставка: {data.get('deliveryType','—')} | {data.get('service','—')}"
+        address_line = f"🏙 {data.get('city','—')} | 📍 {data.get('address','—')}"
+        user_line = f"👤 @{msg.from_user.username or '—'} 🆔 {uid}"
+        items_block = ""
+        if len(items) > 1:
+            for i, item in enumerate(items, 1):
+                items_block += f"\n📦 Товар {i}: {item.get('name','—')}"
+                if item.get('link'):
+                    items_block += f"\n   🔗 {item.get('link')}"
+                if item.get('desc'):
+                    items_block += f"\n   📝 {item.get('desc')}"
+                pc = item.get('photoCount', 0)
+                if pc:
+                    items_block += f"\n   📸 {pc} фото"
+        photo_note = f"📸 Фото: {total_photos} шт." if total_photos else "📸 Фото: немає"
+        if form_type == "product":
+            admin_text = (
+                f"📦 НОВИЙ ЗАПИТ НА ТОВАР {num}\n\n"
+                f"📦 Назва: {data.get('name','—')}\n📝 Опис: {data.get('desc','—')}\n"
+                + (items_block if items_block else "")
+                + f"\n{delivery_line}\n{address_line}\n{photo_note}\n\n{user_line}"
+            )
+        else:
+            admin_text = (
+                f"🛒 НОВА ЗАЯВКА НА ВИКУП {num}\n\n"
+                f"📦 Товар: {data.get('name','—')}\n🔗 {data.get('link','—')}\n"
+                f"📝 Опис: {data.get('desc','—')}\n"
+                + (items_block if items_block else "")
+                + f"\n{delivery_line}\n{address_line}\n{photo_note}\n\n{user_line}"
+            )
+        kb2 = InlineKeyboardMarkup()
+        kb2.add(InlineKeyboardButton(f"📋 Відкрити заявку {num}", callback_data=f"order:{order_id}:list:all:0"))
+        await bot.send_message(MANAGER_ID, admin_text, reply_markup=kb2)
+        all_photo_ids = data.get("allPhotoIds", [])
+        PHOTO_DIR = "/tmp/webapp-photos"
+        sent_photos = 0
+        for photo_id in all_photo_ids[:20]:
+            photo_path = os.path.join(PHOTO_DIR, os.path.basename(photo_id))
+            if os.path.exists(photo_path):
+                try:
+                    caption = f"📸 Фото до заявки {num}" if sent_photos == 0 else None
+                    with open(photo_path, "rb") as f:
+                        await bot.send_photo(MANAGER_ID, types.InputFile(f, filename=photo_id), caption=caption)
+                    sent_photos += 1
+                except Exception:
+                    pass
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton(t("receipt_btn", lang), callback_data=f"receipt:{order_id}"))
+        await msg.answer(
+            f"✅ Заявку {num} прийнято!\n\nМенеджер зв'яжеться з вами найближчим часом.",
+            reply_markup=kb
+        )
+    except Exception as e:
+        await msg.answer(t("error", get_lang(msg.from_user.id)))
+
+
+@dp.message_handler(content_types=types.ContentType.PHOTO)
+async def on_user_photo(msg: types.Message):
+    uid = msg.from_user.id
+    if uid not in photo_states:
+        return
+    state = photo_states[uid]
+    order_id = state["order_id"]
+    num = state["num"]
+    caption = f"📸 Фото до заявки {num}"
+    try:
+        await bot.send_photo(MANAGER_ID, msg.photo[-1].file_id, caption=caption)
+    except Exception:
+        pass
+    state["count"] = state.get("count", 0) + 1
+
+
+@dp.message_handler(content_types=types.ContentType.DOCUMENT)
+async def on_user_doc(msg: types.Message):
+    uid = msg.from_user.id
+    if uid not in photo_states:
+        return
+    state = photo_states[uid]
+    order_id = state["order_id"]
+    num = state["num"]
+    try:
+        await bot.send_document(MANAGER_ID, msg.document.file_id, caption=f"📎 Файл до заявки {num}")
+    except Exception:
+        pass
+    state["count"] = state.get("count", 0) + 1
+
+
+@dp.message_handler()
+async def all_msgs(msg: types.Message):
+    uid = msg.from_user.id
+    lang = get_lang(uid)
+    if uid == MANAGER_ID and uid in admin_states:
+        state = admin_states[uid]
+        if state["state"] == "waiting_reply":
+            client_id, order_id = state["client_id"], state["order_id"]
+            del admin_states[uid]
+            try:
+                client_lang = get_lang(client_id)
+                await bot.send_message(client_id, t("msg_from_mgr", client_lang, id=order_id, text=msg.text))
+                await msg.answer("✅ Повідомлення надіслано.")
+            except Exception:
+                await msg.answer("❌ Не вдалося надіслати.")
+            return
+        if state["state"] == "waiting_price":
+            order_id = state["order_id"]
+            try:
+                price = float(msg.text.strip().replace(",", ".").replace(" ", ""))
+                if price < 0:
+                    raise ValueError("negative")
+                update_price(order_id, price)
+                del admin_states[uid]
+                row = get_order(order_id)
+                o = order_row_to_dict(row)
+                saved = o.get("price", 0)
+                await msg.answer(
+                    f"✅ Ціна товару встановлена: {saved:.2f} ₴ (заявка #{order_id}).\n"
+                    f"Тепер можна генерувати чек."
+                )
+            except (ValueError, TypeError):
+                await msg.answer(
+                    f"❌ Невірний формат числа. Введіть тільки цифри, наприклад: 1200\n"
+                    f"Спробуйте ще раз для заявки #{order_id}:"
+                )
+            return
+        if state["state"] == "waiting_delivery_price":
+            order_id = state["order_id"]
+            try:
+                price = float(msg.text.strip().replace(",", ".").replace(" ", ""))
+                if price < 0:
+                    raise ValueError("negative")
+                update_delivery_price(order_id, price)
+                del admin_states[uid]
+                row = get_order(order_id)
+                o = order_row_to_dict(row)
+                saved = o.get("delivery_price", 0)
+                await msg.answer(
+                    f"✅ Ціна доставки встановлена: {saved:.2f} ₴ (заявка #{order_id}).\n"
+                    f"Тепер можна генерувати чек."
+                )
+            except (ValueError, TypeError):
+                await msg.answer(
+                    f"❌ Невірний формат числа. Введіть тільки цифри, наприклад: 350\n"
+                    f"Спробуйте ще раз для заявки #{order_id}:"
+                )
+            return
+        if state["state"] == "waiting_crm_msg":
+            client_id = state["client_id"]
+            del admin_states[uid]
+            try:
+                await bot.send_message(client_id, f"📨 Повідомлення від менеджера:\n\n{msg.text}")
+                await msg.answer("✅ Повідомлення надіслано клієнту.")
+            except Exception:
+                await msg.answer("❌ Не вдалося надіслати. Можливо клієнт заблокував бота.")
+            return
+        if state["state"] == "waiting_crm_note":
+            client_id = state["client_id"]
+            del admin_states[uid]
+            add_client_note(client_id, msg.text)
+            await msg.answer(f"✅ Нотатку збережено для клієнта ID {client_id}.")
+            return
+        if state["state"] == "waiting_track":
+            order_id = state["order_id"]
+            back_status = state.get("back_status", "all")
+            back_offset = state.get("back_offset", 0)
+            del admin_states[uid]
+            track_num = msg.text.strip()
+            update_tracking(order_id, number=track_num)
+            row = get_order(order_id)
+            o = order_row_to_dict(row)
+            await msg.answer(
+                f"✅ Трек-номер <code>{track_num}</code> збережено для {order_num(order_id)}.",
+                parse_mode="HTML"
+            )
+            ts_label = TRACKING_STATUSES.get(o.get("tracking_status") or "", "")
+            track_msg = (
+                f"📍 Оновлення відстеження {order_num(order_id)}\n\n"
+                + (f"Статус: {ts_label}\n" if ts_label else "")
+                + f"Трек-номер: {track_num}"
+            )
+            try:
+                await bot.send_message(o["user_id"], track_msg)
+            except Exception:
+                pass
+            return
+    if msg.text == t("btn_links", lang):
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton(t("channel_msg", lang), url="https://t.me/+pst_sWSfVaZjYjg6"))
+        await msg.answer(t("channel_msg", lang), reply_markup=kb)
+        return
+    if msg.text == t("btn_manager", lang):
+        kb = InlineKeyboardMarkup()
+        kb.add(InlineKeyboardButton(t("manager_msg", lang), url="https://t.me/gapVerdict"))
+        await msg.answer(t("manager_msg", lang), reply_markup=kb)
+        return
+    if msg.text == t("btn_orders", lang):
+        orders = get_user_orders(uid)
+        if not orders:
+            await msg.answer(t("no_orders", lang))
+            return
+        text = t("orders_title", lang) + "\n\n"
+        kb = InlineKeyboardMarkup(row_width=1)
+        for r in orders[:10]:
+            o = order_row_to_dict(r)
+            num = order_num(o["id"])
+            st = sl(o["status"], lang)
+            form_label = t("order_type_buy" if o["form_type"] == "buyout" else "order_type_prod", lang)
+            text += f"{form_label} {num} — {o['name'][:25]} — {st}\n"
+            kb.add(InlineKeyboardButton(f"📄 {t('receipt_btn', lang)} {num}", callback_data=f"receipt:{o['id']}"))
+        await msg.answer(text, reply_markup=kb)
+        return
+    if msg.text == t("btn_admin", lang) and uid == MANAGER_ID:
+        await msg.answer("🛡 Адмін-панель", reply_markup=admin_panel_kb())
+        return
+    text = f"💬 ПОВІДОМЛЕННЯ\n\n{msg.text}\n\n👤 @{msg.from_user.username}\n🆔 {msg.from_user.id}"
+    await bot.send_message(MANAGER_ID, text)
+    await msg.answer(t("sent_msg", lang))
+
+
+init_db()
+executor.start_polling(dp, skip_updates=True)
+from flask import Flask
+app = Flask(__name__)
+
+@app.route('/')
+def home():
+    return "I am alive"
+
+app.run(host="0.0.0.0", port=3000)
